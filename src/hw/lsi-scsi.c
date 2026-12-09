@@ -30,12 +30,19 @@
 #define LSI_REG_DSTAT     0x0c
 #define LSI_REG_SSTAT1    0x0e
 #define LSI_REG_ISTAT0    0x14
+#define LSI_REG_ISTAT1    0x15
 #define LSI_REG_DSP0      0x2c
 #define LSI_REG_DSP1      0x2d
 #define LSI_REG_DSP2      0x2e
 #define LSI_REG_DSP3      0x2f
+#define LSI_REG_DMODE     0x38
+#define LSI_REG_DIEN      0x39
+#define LSI_REG_DCNTL     0x3b
+#define LSI_REG_SIEN0     0x40
+#define LSI_REG_SIEN1     0x41
 #define LSI_REG_SIST0     0x42
 #define LSI_REG_SIST1     0x43
+#define LSI_REG_CCNTL1    0x57
 
 #define LSI_ISTAT0_DIP    0x01
 #define LSI_ISTAT0_SIP    0x02
@@ -46,12 +53,53 @@
 #define LSI_ISTAT0_SRST   0x40
 #define LSI_ISTAT0_ABRT   0x80
 
+#define LSI_ISTAT1_SRUN   0x02
+#define LSI_DMODE_MAN     0x01
+#define LSI_DMODE_DIOM    0x10
+#define LSI_DMODE_SIOM    0x20
+#define LSI_DCNTL_SSM     0x10
+
 #define LSI_SIST0_MA      0x80  // phase mismatch
 #define LSI_SSTAT1_PHASE  0x07  // latched SCSI phase (MSG, C/D, I/O)
 #define LSI_PHASE_STATUS  0x03
 
 /* index of the "status" instruction in the script below */
 #define LSI_SCRIPT_STATUS 16
+
+/* Bounded poll deadline: 10 s wall clock backed by 2,000,000 x usleep(5)
+ * for the case where timer ticks are unavailable. */
+#define LSI_OP_TIMEOUT_MS 10000
+#define LSI_OP_MAX_POLLS  2000000
+
+#define LSI_NUM_TARGETS   7
+#define LSI_ALL_TARGETS   ((1 << LSI_NUM_TARGETS) - 1)
+#define LSI_MAX_HBA       8
+
+struct lsi_ua_s {
+    u16 bdf;
+    u8 used;
+    u8 pending;
+};
+static struct lsi_ua_s lsi_ua[LSI_MAX_HBA];
+static int lsi_in_recovery;
+
+static u8 *
+lsi_ua_slot(u16 bdf)
+{
+    int i;
+    for (i = 0; i < LSI_MAX_HBA; i++)
+        if (lsi_ua[i].used && lsi_ua[i].bdf == bdf)
+            return &lsi_ua[i].pending;
+    for (i = 0; i < LSI_MAX_HBA; i++) {
+        if (!lsi_ua[i].used) {
+            lsi_ua[i].used = 1;
+            lsi_ua[i].bdf = bdf;
+            lsi_ua[i].pending = 0;
+            return &lsi_ua[i].pending;
+        }
+    }
+    return &lsi_ua[LSI_MAX_HBA - 1].pending;
+}
 
 struct lsi_lun_s {
     struct drive_s drive;
@@ -91,6 +139,113 @@ lsi_scsi_revalidate_iobase(struct lsi_lun_s *llun_gf, u32 iobase)
     return bar;
 }
 
+/*
+ * Reset the controller via ISTAT0.SRST and explicitly release SRST.
+ * Mark targets on this controller for post-reset UNIT ATTENTION drain in
+ * case an older emulator still cold-resets the SCSI bus on SRST.
+ */
+static void
+lsi_reset_chip(u32 iobase, u16 bdf)
+{
+    outb(LSI_ISTAT0_SRST, iobase + LSI_REG_ISTAT0);
+    outb(0, iobase + LSI_REG_ISTAT0);
+    *lsi_ua_slot(bdf) = LSI_ALL_TARGETS;
+}
+
+/*
+ * Check via non-destructive register reads whether an OS driver left the
+ * controller running SCRIPTS, in manual/single-step mode, with pending or
+ * enabled interrupts, with I/O-space DMA routing, or with 64-bit block move
+ * flags armed. If so, reset the chip before starting firmware SCRIPTS and
+ * drain any post-reset UNIT ATTENTION on the target.
+ */
+static void
+lsi_pre_op_recover(struct disk_op_s *op, u32 iobase, u16 bdf, u16 target)
+{
+    if (lsi_in_recovery)
+        return;
+
+    u8 istat0 = inb(iobase + LSI_REG_ISTAT0);
+    u8 istat1 = inb(iobase + LSI_REG_ISTAT1);
+    u8 dmode = inb(iobase + LSI_REG_DMODE);
+    u8 dcntl = inb(iobase + LSI_REG_DCNTL);
+    u8 dien = inb(iobase + LSI_REG_DIEN);
+    u8 sien0 = inb(iobase + LSI_REG_SIEN0);
+    u8 sien1 = inb(iobase + LSI_REG_SIEN1);
+    u8 ccntl1 = inb(iobase + LSI_REG_CCNTL1);
+
+    /* Unmapped PCI I/O reads 0xff; do not treat that as active chip state. */
+    if (istat0 == 0xff && istat1 == 0xff && dmode == 0xff && dcntl == 0xff)
+        return;
+
+    const char *why = NULL;
+    if (istat1 & LSI_ISTAT1_SRUN)
+        why = "SRUN";
+    else if (dmode & LSI_DMODE_MAN)
+        why = "MAN";
+    else if (dcntl & LSI_DCNTL_SSM)
+        why = "SSM";
+    else if (istat0 & (LSI_ISTAT0_DIP | LSI_ISTAT0_SIP))
+        why = "INTR";
+    else if (istat0 & LSI_ISTAT0_INTF)
+        why = "INTF";
+    else if (dmode & (LSI_DMODE_SIOM | LSI_DMODE_DIOM))
+        why = "IOM";
+    else if (ccntl1)
+        why = "CCNTL1";
+    else if (dien)
+        why = "DIEN";
+    else if (sien0 || sien1)
+        why = "SIEN";
+
+    if (why) {
+        dprintf(3, "lsi: recovering controller (%s) istat0=0x%02x istat1=0x%02x"
+                   " dmode=0x%02x dcntl=0x%02x dien=0x%02x sien0=0x%02x"
+                   " sien1=0x%02x ccntl1=0x%02x tgt=%d\n",
+                why, istat0, istat1, dmode, dcntl, dien, sien0, sien1, ccntl1,
+                target);
+        lsi_reset_chip(iobase, bdf);
+    }
+
+    if (dien)
+        outb(0, iobase + LSI_REG_DIEN);
+    if (sien0)
+        outb(0, iobase + LSI_REG_SIEN0);
+    if (sien1)
+        outb(0, iobase + LSI_REG_SIEN1);
+
+    u8 *ua = lsi_ua_slot(bdf);
+    if (target < LSI_NUM_TARGETS && (*ua & (1 << target))) {
+        struct disk_op_s dop;
+        *ua &= ~(1 << target);
+        memset(&dop, 0, sizeof(dop));
+        dop.drive_fl = op->drive_fl;
+        lsi_in_recovery = 1;
+        int ret = scsi_is_ready(&dop);
+        lsi_in_recovery = 0;
+        dprintf(3, "lsi: drained post-reset UA tgt=%d ret=%d\n", target, ret);
+    }
+}
+
+/*
+ * Reset the controller before returning on poll timeout so SCRIPTS cannot
+ * DMA into the stack frame of lsi_scsi_process_op() after it returns.
+ */
+static int
+lsi_op_timeout(u32 iobase, u16 bdf, u16 target, u32 polls)
+{
+    u8 istat0 = inb(iobase + LSI_REG_ISTAT0);
+    u8 istat1 = inb(iobase + LSI_REG_ISTAT1);
+    u8 dmode = inb(iobase + LSI_REG_DMODE);
+    u8 dcntl = inb(iobase + LSI_REG_DCNTL);
+
+    dprintf(3, "lsi: op timeout tgt=%d polls=%u istat0=0x%02x istat1=0x%02x"
+               " dmode=0x%02x dcntl=0x%02x\n",
+            target, polls, istat0, istat1, dmode, dcntl);
+    lsi_reset_chip(iobase, bdf);
+    return DISK_RET_ETIMEOUT;
+}
+
 int
 lsi_scsi_process_op(struct disk_op_s *op)
 {
@@ -106,6 +261,8 @@ lsi_scsi_process_op(struct disk_op_s *op)
         return default_process_op(op);
     u32 iobase = GET_GLOBALFLAT(llun_gf->iobase);
     iobase = lsi_scsi_revalidate_iobase(llun_gf, iobase);
+    u16 bdf = GET_GLOBALFLAT(llun_gf->drive.cntl_id);
+    lsi_pre_op_recover(op, iobase, bdf, target);
     u32 dma = ((scsi_is_read(op) ? 0x01000000 : 0x00000000) |
                (op->count * blocksize));
     u8 msgout[] = {
@@ -155,6 +312,14 @@ lsi_scsi_process_op(struct disk_op_s *op)
     outb((dsp >> 16) & 0xff, iobase + LSI_REG_DSP2);
     outb((dsp >> 24) & 0xff, iobase + LSI_REG_DSP3);
 
+    struct wait_t deadline;
+    int use_timer = 0;
+    u32 polls = 0;
+    if (ticks_from_ms(10) != 0) {
+        timer_calc2_ms(&deadline, LSI_OP_TIMEOUT_MS);
+        use_timer = 1;
+    }
+
     int restarted = 0;
     for (;;) {
         u8 dstat = inb(iobase + LSI_REG_DSTAT);
@@ -184,6 +349,10 @@ lsi_scsi_process_op(struct disk_op_s *op)
         }
         if (dstat & 0x04) {
             break;
+        }
+        if (++polls >= LSI_OP_MAX_POLLS
+            || (use_timer && timer_check2(&deadline))) {
+            return lsi_op_timeout(iobase, bdf, target, polls);
         }
         usleep(5);
     }
@@ -263,6 +432,7 @@ init_lsi_scsi(void *data)
 
     // reset
     outb(LSI_ISTAT0_SRST, iobase + LSI_REG_ISTAT0);
+    outb(0, iobase + LSI_REG_ISTAT0);
 
     int i;
     for (i = 0; i < 7; i++)
