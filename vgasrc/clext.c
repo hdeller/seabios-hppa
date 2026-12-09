@@ -309,13 +309,13 @@ clext_list_modes(u16 seg, u16 *dest, u16 *last)
  ****************************************************************/
 
 int
-clext_get_window(struct vgamode_s *vmode_g, int window)
+clext_get_window(struct vgamode_s *curmode_g, int window)
 {
     return stdvga_grdc_read(window + 9);
 }
 
 int
-clext_set_window(struct vgamode_s *vmode_g, int window, int val)
+clext_set_window(struct vgamode_s *curmode_g, int window, int val)
 {
     if (val >= 0x100)
         return -1;
@@ -324,26 +324,36 @@ clext_set_window(struct vgamode_s *vmode_g, int window, int val)
 }
 
 int
-clext_get_linelength(struct vgamode_s *vmode_g)
+clext_get_win_granularity(struct vgamode_s *vmode_g)
+{
+    if (!is_cirrus_mode(vmode_g))
+        return 16;
+    u32 size = (u32)GET_GLOBAL(vmode_g->width) * GET_GLOBAL(vmode_g->height)
+               * DIV_ROUND_UP(GET_GLOBAL(vmode_g->depth), 8);
+    return size > 1024 * 1024 ? 16 : 4;
+}
+
+int
+clext_get_linelength(struct vgamode_s *curmode_g)
 {
     u16 crtc_addr = stdvga_get_crtc();
     u8 reg13 = stdvga_crtc_read(crtc_addr, 0x13);
     u8 reg1b = stdvga_crtc_read(crtc_addr, 0x1b);
-    return (((reg1b & 0x10) << 4) + reg13) * 8 / stdvga_vram_ratio(vmode_g);
+    return (((reg1b & 0x10) << 4) + reg13) * 8 / stdvga_vram_ratio(curmode_g);
 }
 
 int
-clext_set_linelength(struct vgamode_s *vmode_g, int val)
+clext_set_linelength(struct vgamode_s *curmode_g, int val)
 {
     u16 crtc_addr = stdvga_get_crtc();
-    val = DIV_ROUND_UP(val * stdvga_vram_ratio(vmode_g), 8);
+    val = DIV_ROUND_UP(val * stdvga_vram_ratio(curmode_g), 8);
     stdvga_crtc_write(crtc_addr, 0x13, val);
     stdvga_crtc_mask(crtc_addr, 0x1b, 0x10, (val & 0x100) >> 4);
     return 0;
 }
 
 int
-clext_get_displaystart(struct vgamode_s *vmode_g)
+clext_get_displaystart(struct vgamode_s *curmode_g)
 {
     u16 crtc_addr = stdvga_get_crtc();
     u8 b2 = stdvga_crtc_read(crtc_addr, 0x0c);
@@ -352,14 +362,14 @@ clext_get_displaystart(struct vgamode_s *vmode_g)
     u8 b4 = stdvga_crtc_read(crtc_addr, 0x1d);
     int val = (b1 | (b2<<8) | ((b3 & 0x01) << 16) | ((b3 & 0x0c) << 15)
                | ((b4 & 0x80) << 12));
-    return val * 4 / stdvga_vram_ratio(vmode_g);
+    return val * 4 / stdvga_vram_ratio(curmode_g);
 }
 
 int
-clext_set_displaystart(struct vgamode_s *vmode_g, int val)
+clext_set_displaystart(struct vgamode_s *curmode_g, int val)
 {
     u16 crtc_addr = stdvga_get_crtc();
-    val = val * stdvga_vram_ratio(vmode_g) / 4;
+    val = val * stdvga_vram_ratio(curmode_g) / 4;
     stdvga_crtc_write(crtc_addr, 0x0d, val);
     stdvga_crtc_write(crtc_addr, 0x0c, val >> 8);
     stdvga_crtc_mask(crtc_addr, 0x1d, 0x80, (val & 0x0800) >> 4);
@@ -421,15 +431,15 @@ cirrus_switch_mode(struct cirrus_mode_s *table)
 }
 
 static void
-cirrus_enable_16k_granularity(void)
+cirrus_set_granularity(int kb)
 {
-    stdvga_grdc_mask(0x0b, 0x00, 0x20);
+    stdvga_grdc_mask(0x0b, 0x20, kb == 16 ? 0x20 : 0x00);
 }
 
 static void
 cirrus_clear_vram(u16 fill)
 {
-    cirrus_enable_16k_granularity();
+    cirrus_set_granularity(16);
     int count = GET_GLOBAL(VBE_total_memory) / (16 * 1024);
     int i;
     for (i=0; i<count; i++) {
@@ -452,11 +462,10 @@ clext_set_mode(struct vgamode_s *vmode_g, int flags)
     cirrus_switch_mode(table_g);
     if (GET_GLOBAL(vmode_g->memmodel) == MM_PACKED && !(flags & MF_NOPALETTE))
         stdvga_set_packed_palette();
-    if (!(flags & MF_LINEARFB))
-        cirrus_enable_16k_granularity();
     if (!(flags & MF_NOCLEARMEM))
         // fill with 0xff to keep win 2K happy
         cirrus_clear_vram(flags & MF_LEGACY ? 0xffff : 0x0000);
+    cirrus_set_granularity(clext_get_win_granularity(vmode_g));
     return 0;
 }
 
@@ -626,7 +635,6 @@ clext_setup(void)
     SET_VGA(VBE_framebuffer, lfb_addr);
     u16 totalmem = cirrus_get_memsize();
     SET_VGA(VBE_total_memory, totalmem * 64 * 1024);
-    SET_VGA(VBE_win_granularity, 16);
     SET_VGA(cirrus_chip_id, stdvga_crtc_read(stdvga_get_crtc(), 0x27));
 
     return 0;
