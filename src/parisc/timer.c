@@ -20,16 +20,45 @@ pmtimer_setup(u16 ioport)
 {
 }
 
+/*
+ * CR16 arithmetic helpers.
+ *
+ * PAGE0->mem_10msec holds CR16 ticks per 10 ms as an unsigned 32-bit value
+ * (2,500,000 at 250 MHz, 7,500,000 at 750 MHz, 10,000,000 at 1000 MHz).
+ * Computing count * PAGE0->mem_10msec in 32-bit unsigned arithmetic wraps
+ * at 2^32 for moderate counts (e.g. >= 573 at 750 MHz, >= 430 at 1000 MHz),
+ * turning a wait into a much shorter remainder.
+ *
+ * Because timer_check() compares (s32)(now - end), no single wait can exceed
+ * 2^31 - 1 ticks (2.147 s at 1000 MHz, 2.86 s at 750 MHz). Longer single-wait
+ * requests are capped to TIMER_MAX_TICKS rather than wrapping into immediate
+ * expiry, mdelay() walks long sleeps in 500 ms chunks, and callers needing
+ * longer deadlines use timer_calc2_ms() / timer_check2().
+ */
+#define TIMER_MAX_TICKS 0x7fffffffU
+
+static u32 ticks_cap(u64 ticks)
+{
+    return ticks > TIMER_MAX_TICKS ? TIMER_MAX_TICKS : (u32)ticks;
+}
+
+/* Ticks for count units, where 10 ms holds units_per_10ms units
+ * (10 for ms, 10000 for us, 10000000 for ns). */
+static u32 ticks_from(u64 count, u64 units_per_10ms)
+{
+    return ticks_cap(count * PAGE0->mem_10msec / units_per_10ms);
+}
+
 // Return the number of milliseconds in 'ticks' number of timer irqs.
 u32 ticks_to_ms(u32 ticks)
 {
-    return (10 * ticks / PAGE0->mem_10msec);
+    return (u32)((u64)ticks * 10 / PAGE0->mem_10msec);
 }
 
 
 u32 ticks_from_ms(u32 ms)
 {
-    return (ms * PAGE0->mem_10msec / 10);
+    return ticks_from(ms, 10);
 }
 
 
@@ -63,13 +92,18 @@ timer_sleep(u32 diff)
 }
 
 void ndelay(u32 count) {
-    timer_sleep((count * PAGE0->mem_10msec / 10) / 1000 / 1000);
+    timer_sleep(ticks_from(count, 10000000));
 }
 void udelay(u32 count) {
-    timer_sleep((count * PAGE0->mem_10msec / 10) / 1000);
+    timer_sleep(ticks_from(count, 10000));
 }
 void mdelay(u32 count) {
-    timer_sleep((count * PAGE0->mem_10msec / 10));
+    /* 500 ms per chunk stays under the 2^31 horizon up to 4000 MHz. */
+    while (count) {
+        u32 step = count > 500 ? 500 : count;
+        timer_sleep(ticks_from(step, 10));
+        count -= step;
+    }
 }
 
 void nsleep(u32 count) {
@@ -86,12 +120,12 @@ void msleep(u32 count) {
 u32
 timer_calc(u32 msecs)
 {
-    return (msecs * PAGE0->mem_10msec / 10) + timer_read();
+    return ticks_from(msecs, 10) + timer_read();
 }
 u32
 timer_calc_usec(u32 usecs)
 {
-    return ((usecs * PAGE0->mem_10msec / 10) / 1000) + timer_read();
+    return ticks_from(usecs, 10000) + timer_read();
 }
 
 void
@@ -100,6 +134,10 @@ timer_calc2_ms(struct wait_t *w, u32 msecs)
     w->usecs = msecs / 1000;
     w->end = msecs % 1000;
     if (w->end == 0) {
+        if (w->usecs == 0) {
+            w->end = timer_calc(0);
+            return;
+        }
         w->end = 1000;
         w->usecs -= 1;
     }
